@@ -1,0 +1,3 @@
+stage,rows,LD2450 sees target %,LD2412 presence %,PIR high %,LD2450 zone>0 %,LD2412 zone>0 %,PIR zone>0 %,Fused zone>0 %,Fused FAULT %
+"Empty room (2 min, ends trimmed 15 s)",582,0.0,100.0,0.0,0.0,0.0,0.0,0.9,0.0
+"Walk-ins (incl. knocked cable, 12 s FAULT)",530,41.3,100.0,0.0,30.2,51.1,0.0,86.0,11.1

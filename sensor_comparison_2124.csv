@@ -1,0 +1,5 @@
+stage,rows,LD2450 sees a target %,LD2412 reports presence %,PIR high %,LD2450 zone>0 %,LD2412 zone>0 %
+Empty room (middle 2 min),1187,5,100,15,2,4
+"Calibration, standing still",1314,48,100,15,21,58
+Walk-ins,1750,68,100,15,40,74
+45° approaches,467,38,100,12,30,25

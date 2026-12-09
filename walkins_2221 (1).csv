@@ -1,0 +1,4 @@
+walk,danger_at,min_dist_m,t_1p5_to_0p5_s,reading_before_1p5,fused_zone_before,fused_reached_danger
+1,22:25:36.470,0.328,9.1,not seen,1,True
+2,22:25:50.454,0.232,0.0,not seen,1,True
+3,22:26:05.247,0.261,0.6,1.55 m,1,True

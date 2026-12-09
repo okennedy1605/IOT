@@ -1,0 +1,12 @@
+quantity,value
+valid recording,21:04 1 Dec to 08:02 2 Dec (10.97 h)
+rows kept (valid run),39338
+corrupted lines dropped (whole file),200 of 47061
+lights off,23:27
+first morning light,07:39
+light while lights on,3.3-4.2 lux (max 6.7)
+temperature start-of-night (1st hour median),45.8 C
+temperature end (last hour median),41.9 C
+vibration noise floor 23:30-07:00 (median),2.4 mg
+vibration 99th pct 23:30-07:00,2.6 mg
+seconds above 12 mg (5x floor),"34 (32 before 23:30, 2 after 07:00)"
