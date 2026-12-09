@@ -1,0 +1,568 @@
+#include <Wire.h>
+#include <WiFi.h>
+#include <PubSubClient.h>   // Library Manager: "PubSubClient" by Nick O'Leary
+#define USE_OLED 1
+#if USE_OLED
+  #include <Adafruit_GFX.h>
+  #include <Adafruit_SSD1306.h>
+#endif
+const char *WIFI_SSID = "WIFINAME";
+const char *WIFI_PASS = "WIFIPASSWORD";
+const char *MQTT_HOST = "192.168.xxx";   
+const uint16_t MQTT_PORT = 1883;
+#define TOPIC_BASE "guard"                 // guard/state, guard/event, guard/status, guard/cmd, guard/pong
+const uint32_t STATE_PERIOD_MS = 200;      // state messages to the dashboard: 5 per second
+
+// ----------------------------- PIN MAP -------------------------------------
+const int PIN_LD2412_RX  = 35;  // ESP32 RX1 <- LD2412 TX
+const int PIN_LD2412_OUT = 34;  // LD2412 OUT (HIGH = presence)
+const int PIN_LD2450_RX  = 16;  // RX2 <- LD2450 TX
+const int PIN_LD2450_TX  = 17;  // TX2 -> LD2450 RX
+const int PIN_PIR        = 4;
+const int PIN_BUTTON     = 18;  // marker button, to GND
+const int PIN_SDA        = 21;
+const int PIN_SCL        = 22;
+const int PIN_LIGHT_R    = 25;
+const int PIN_LIGHT_G    = 26;
+const int PIN_BUZZER     = 27;
+
+// ----------------------------- SAFETY SETTINGS -----------------------------
+int      WARN_MM          = 1500;  // warning zone edge (change live with w####)
+int      DANGER_MM        = 500;   // danger zone edge  (change live with d####)
+const uint32_t HOLD_MS    = 1000;  // keep a zone this long after last detection
+const bool FAIL_SAFE      = true;  // a silent radar -> fault (red flashing)
+const uint32_t STALE_MS   = 2000;  // radar counts as silent after this long
+const uint32_t PIR_WARMUP_MS = 60000; // ignore the PIR while it settles
+
+// ----------------------------- LOGGING -------------------------------------
+const uint32_t USB_BAUD       = 115200;
+const uint32_t LOG_PERIOD_MS  = 100;   // 10 Hz
+const uint32_t IMU_PERIOD_US  = 4000;  // 250 Hz vibration sampling
+const uint32_t LUX_PERIOD_MS  = 200;
+const uint32_t OLED_PERIOD_MS = 250;
+const uint32_t HEALTH_PERIOD_MS = 5000;
+const uint8_t ADDR_MPU = 0x68, ADDR_LUX = 0x23, ADDR_OLED = 0x3C;
+
+#if USE_OLED
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+#endif
+bool mpuOk = false, luxOk = false, oledOk = false;
+
+// ----------------------------- SENSOR STATE --------------------------------
+struct {
+  int state = -1, moveCm = -1, moveEn = -1, statCm = -1, statEn = -1;
+  uint32_t lastFrameMs = 0, frames = 0, bytes = 0;
+} ld2412;
+
+struct Target { int x = 0, y = 0, v = 0; bool valid = false; };
+struct {
+  Target t[3];
+  int n = -1;
+  uint32_t lastFrameMs = 0, frames = 0, bytes = 0;
+} ld2450;
+
+float ax = 0, ay = 0, az = 0, lux = -1;
+double vibSum = 0, vibSumSq = 0;
+uint32_t vibN = 0;
+
+// ----------------------------- ZONE STATE ----------------------------------
+int zone2450 = 0, zone2412 = 0, zonePir = 0, zoneOut = 0;
+int nearMm = -1;
+uint32_t lastSeenWarn = 0, lastSeenDanger = 0;
+bool seenWarn = false, seenDanger = false;
+uint32_t zoneChangeMs = 0, zoneChanges = 0;
+bool buzzerMuted = false;
+int markerId = 0, markerWindow = 0;
+bool lastButton = false;
+
+// ----------------------------- NETWORK SHARED DATA -------------------------
+// (declared up here so every function below can use them)
+struct Snap {
+  uint32_t t; int zone, z2450, z2412, zpir, nearMm, n2450;
+  int tx[3], ty[3], tv[3]; bool tval[3];
+  int st2412, mv2412, sc2412, out2412, pir; float lux;
+  int warn, danger, marker; bool muted;
+  uint32_t f2450, f2412;
+};
+struct ZoneEvent { uint32_t t; int8_t from, to, z2450, z2412, zpir; int nearMm; };
+struct Cmd { char s[24]; };
+
+Snap snapShared;
+portMUX_TYPE snapMux = portMUX_INITIALIZER_UNLOCKED;
+QueueHandle_t evQueue, cmdQueue;
+volatile bool netWifi = false, netMqtt = false;
+volatile int  netRssi = 0;
+volatile uint32_t netConnects = 0, netPublished = 0;
+
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+// ----------------------------- HELPERS -------------------------------------
+bool i2cPresent(uint8_t a) { Wire.beginTransmission(a); return Wire.endTransmission() == 0; }
+void i2cWrite8(uint8_t a, uint8_t r, uint8_t v) {
+  Wire.beginTransmission(a); Wire.write(r); Wire.write(v); Wire.endTransmission();
+}
+
+bool mpuBegin() {
+  if (!i2cPresent(ADDR_MPU)) return false;
+  i2cWrite8(ADDR_MPU, 0x6B, 0x00);
+  i2cWrite8(ADDR_MPU, 0x1A, 0x02);
+  i2cWrite8(ADDR_MPU, 0x1C, 0x00);
+  return true;
+}
+void mpuSample() {
+  Wire.beginTransmission(ADDR_MPU); Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.requestFrom((uint8_t)ADDR_MPU, (uint8_t)6) != 6) return;
+  int16_t rx = (Wire.read() << 8) | Wire.read();
+  int16_t ry = (Wire.read() << 8) | Wire.read();
+  int16_t rz = (Wire.read() << 8) | Wire.read();
+  ax = rx / 16384.0f; ay = ry / 16384.0f; az = rz / 16384.0f;
+  double m = sqrt((double)ax * ax + (double)ay * ay + (double)az * az);
+  vibSum += m; vibSumSq += m * m; vibN++;
+}
+bool luxBegin() {
+  if (!i2cPresent(ADDR_LUX)) return false;
+  Wire.beginTransmission(ADDR_LUX); Wire.write(0x01); Wire.endTransmission();
+  Wire.beginTransmission(ADDR_LUX); Wire.write(0x10); Wire.endTransmission();
+  return true;
+}
+void luxRead() {
+  if (Wire.requestFrom((uint8_t)ADDR_LUX, (uint8_t)2) != 2) return;
+  lux = ((Wire.read() << 8) | Wire.read()) / 1.2f;
+}
+
+// LD2412 frame: F4 F3 F2 F1 | len(2) | 02 AA state mDist(2) mEn sDist(2) sEn 55 00 | F8 F7 F6 F5
+void ld2412Feed(uint8_t b) {
+  static const uint8_t HEAD[4] = {0xF4, 0xF3, 0xF2, 0xF1};
+  static uint8_t buf[64];
+  static int idx = 0, len = 0;
+  ld2412.bytes++;
+  if (idx < 4) { if (b == HEAD[idx]) buf[idx++] = b; else idx = (b == HEAD[0]) ? 1 : 0; return; }
+  buf[idx++] = b;
+  if (idx == 6) { len = buf[4] | (buf[5] << 8); if (len < 9 || len > 54) { idx = 0; return; } }
+  if (idx > 6 && idx == 10 + len) {
+    const uint8_t *d = &buf[6], *t = &buf[6 + len];
+    if (t[0] == 0xF8 && t[1] == 0xF7 && t[2] == 0xF6 && t[3] == 0xF5 && d[1] == 0xAA) {
+      ld2412.state  = d[2];
+      ld2412.moveCm = d[3] | (d[4] << 8);
+      ld2412.moveEn = d[5];
+      ld2412.statCm = d[6] | (d[7] << 8);
+      ld2412.statEn = d[8];
+      ld2412.lastFrameMs = millis();
+      ld2412.frames++;
+    }
+    idx = 0;
+  }
+}
+
+// LD2450 frame (30 bytes): AA FF 03 00 | 3 x [x y speed res] | 55 CC ; MSB set = positive
+int ld2450Decode(uint16_t r) { return (r & 0x8000) ? (int)(r & 0x7FFF) : -(int)(r & 0x7FFF); }
+void ld2450Feed(uint8_t b) {
+  static uint8_t f[30];
+  static int idx = 0;
+  static const uint8_t HEAD[4] = {0xAA, 0xFF, 0x03, 0x00};
+  ld2450.bytes++;
+  if (idx < 4) { if (b == HEAD[idx]) f[idx++] = b; else idx = (b == HEAD[0]) ? 1 : 0; return; }
+  f[idx++] = b;
+  if (idx < 30) return;
+  idx = 0;
+  if (f[28] != 0x55 || f[29] != 0xCC) return;
+  int n = 0;
+  for (int i = 0; i < 3; i++) {
+    const uint8_t *p = &f[4 + i * 8];
+    uint16_t rx = p[0] | (p[1] << 8), ry = p[2] | (p[3] << 8), rv = p[4] | (p[5] << 8);
+    Target &t = ld2450.t[i];
+    t.valid = (rx | ry | rv) != 0;
+    t.x = t.valid ? ld2450Decode(rx) : 0;
+    t.y = t.valid ? ld2450Decode(ry) : 0;
+    t.v = t.valid ? ld2450Decode(rv) : 0;
+    if (t.valid) n++;
+  }
+  ld2450.n = n;
+  ld2450.lastFrameMs = millis();
+  ld2450.frames++;
+}
+
+// ----------------------------- ZONE LOGIC ----------------------------------
+int zoneFromMm(int mm) {
+  if (mm < 0) return 0;
+  if (mm <= DANGER_MM) return 2;
+  if (mm <= WARN_MM) return 1;
+  return 0;
+}
+
+// signed difference: a frame that arrived after 'now' was read (same loop pass)
+// must not wrap round to a huge age and fake a fault
+bool stale(uint32_t lastMs, uint32_t frames, uint32_t now) {
+  return frames == 0 || (int32_t)(now - lastMs) > (int32_t)STALE_MS;
+}
+
+// returns true if the output zone changed
+bool updateZones(uint32_t now) {
+  bool s2450 = stale(ld2450.lastFrameMs, ld2450.frames, now);
+  bool s2412 = stale(ld2412.lastFrameMs, ld2412.frames, now);
+
+  // LD2450: nearest valid target
+  nearMm = -1;
+  if (!s2450) {
+    for (auto &t : ld2450.t) {
+      if (!t.valid) continue;
+      int d = (int)sqrtf((float)t.x * t.x + (float)t.y * t.y);
+      if (nearMm < 0 || d < nearMm) nearMm = d;
+    }
+  }
+  zone2450 = zoneFromMm(nearMm);
+
+  // LD2412: distance of whatever it reports (moving, still, or the nearer of both)
+  // a target only counts if its distance AND energy are non-zero
+  // (the LD2412 sometimes reports "still target" with 0 cm / energy 0)
+  int d2412 = -1;
+  if (!s2412) {
+    bool mv = (ld2412.state == 1 || ld2412.state == 3) && ld2412.moveCm > 0 && ld2412.moveEn > 0;
+    bool st = (ld2412.state == 2 || ld2412.state == 3) && ld2412.statCm > 0 && ld2412.statEn > 0;
+    if (mv && st)  d2412 = min(ld2412.moveCm, ld2412.statCm) * 10;
+    else if (mv)   d2412 = ld2412.moveCm * 10;
+    else if (st)   d2412 = ld2412.statCm * 10;
+  }
+  zone2412 = zoneFromMm(d2412);
+
+  // PIR: motion = warning, after warm-up
+  zonePir = (now > PIR_WARMUP_MS && digitalRead(PIN_PIR)) ? 1 : 0;
+
+  int raw = max(zone2450, max(zone2412, zonePir));
+  if (raw >= 1) { lastSeenWarn = now; seenWarn = true; }
+  if (raw >= 2) { lastSeenDanger = now; seenDanger = true; }
+
+  int z = 0;
+  if (seenDanger && now - lastSeenDanger < HOLD_MS) z = 2;
+  else if (seenWarn && now - lastSeenWarn < HOLD_MS) z = 1;
+  if (FAIL_SAFE && (s2450 || s2412)) z = 3;
+
+  if (z != zoneOut) { zoneOut = z; zoneChangeMs = now; zoneChanges++; return true; }
+  return false;
+}
+
+void driveOutputs(uint32_t now) {
+  bool r = false, g = false, bz = false;
+  switch (zoneOut) {
+    case 0: g = true; break;
+    case 1: r = true; g = true; break;                        // amber
+    case 2: r = true; bz = (now % 250) < 120; break;          // red + 4 Hz beep
+    case 3: r = (now % 500) < 250; break;                     // red flashing, no beep
+  }
+  digitalWrite(PIN_LIGHT_R, r);
+  digitalWrite(PIN_LIGHT_G, g);
+  digitalWrite(PIN_BUZZER, bz && !buzzerMuted);
+}
+
+// ----------------------------- OUTPUT ROW ----------------------------------
+void printRow(uint32_t now, int rowType) {
+  double vib = -1;
+  if (rowType == 0) {
+    if (vibN > 1) {
+      double mean = vibSum / vibN, var = vibSumSq / vibN - mean * mean;
+      vib = var > 0 ? sqrt(var) : 0;
+    }
+    vibSum = vibSumSq = 0; vibN = 0;
+  }
+  bool s2450 = stale(ld2450.lastFrameMs, ld2450.frames, now);
+  bool s2412 = stale(ld2412.lastFrameMs, ld2412.frames, now);
+
+  char line[360];
+  int k = snprintf(line, sizeof(line), "%lu,%d,%d,%d,", (unsigned long)now, rowType,
+                   digitalRead(PIN_PIR), digitalRead(PIN_LD2412_OUT));
+  if (s2412) k += snprintf(line + k, sizeof(line) - k, "-1,,,,,");
+  else       k += snprintf(line + k, sizeof(line) - k, "%d,%d,%d,%d,%d,",
+                           ld2412.state, ld2412.moveCm, ld2412.moveEn, ld2412.statCm, ld2412.statEn);
+  if (s2450) k += snprintf(line + k, sizeof(line) - k, "-1,,,,,,,,,,");
+  else {
+    k += snprintf(line + k, sizeof(line) - k, "%d,", ld2450.n);
+    for (auto &t : ld2450.t) {
+      if (t.valid) k += snprintf(line + k, sizeof(line) - k, "%d,%d,%d,", t.x, t.y, t.v);
+      else         k += snprintf(line + k, sizeof(line) - k, ",,,");
+    }
+  }
+  k += snprintf(line + k, sizeof(line) - k, "%d,%d,%d,%d,%d,", nearMm, zone2450, zone2412, zonePir, zoneOut);
+  if (luxOk) k += snprintf(line + k, sizeof(line) - k, "%.1f,", lux);
+  else       k += snprintf(line + k, sizeof(line) - k, ",");
+  if (mpuOk && rowType == 0) k += snprintf(line + k, sizeof(line) - k, "%.3f,%.3f,%.3f,%.4f,", ax, ay, az, vib);
+  else                       k += snprintf(line + k, sizeof(line) - k, ",,,,");
+  snprintf(line + k, sizeof(line) - k, "%d,%d,%d,%d",
+           lastButton, rowType == 0 ? markerWindow : 0, WARN_MM, DANGER_MM);
+  Serial.println(line);
+  if (rowType == 0) markerWindow = 0;
+}
+
+// ----------------------------- MISC ----------------------------------------
+void selfTest() {
+  Serial.println("# Output self-test: GREEN, AMBER, RED, buzzer");
+  digitalWrite(PIN_LIGHT_G, HIGH); delay(500);
+  digitalWrite(PIN_LIGHT_R, HIGH); delay(500);
+  digitalWrite(PIN_LIGHT_G, LOW);  delay(500);
+  digitalWrite(PIN_BUZZER, HIGH);  delay(120); digitalWrite(PIN_BUZZER, LOW);
+  digitalWrite(PIN_LIGHT_R, LOW);  delay(200);
+}
+
+void printSettings() {
+  Serial.printf("# ZONES warn<=%d mm, danger<=%d mm, hold %lu ms, fail-safe %s, buzzer %s\n",
+                WARN_MM, DANGER_MM, (unsigned long)HOLD_MS, FAIL_SAFE ? "on" : "off",
+                buzzerMuted ? "MUTED" : "on");
+}
+
+void printHealth(uint32_t now) {
+  Serial.printf("# HEALTH t=%lu | LD2412 bytes=%lu frames=%lu | LD2450 bytes=%lu frames=%lu"
+                " | MPU=%d LUX=%d OLED=%d | PIR=%d%s | zone=%d changes=%lu | WiFi=%d MQTT=%d rssi=%d sent=%lu\n",
+                (unsigned long)now, (unsigned long)ld2412.bytes, (unsigned long)ld2412.frames,
+                (unsigned long)ld2450.bytes, (unsigned long)ld2450.frames,
+                mpuOk, luxOk, oledOk, digitalRead(PIN_PIR),
+                now < PIR_WARMUP_MS ? " (warming up)" : "", zoneOut, (unsigned long)zoneChanges,
+                (int)netWifi, (int)netMqtt, (int)netRssi, (unsigned long)netPublished);
+}
+
+void drawOled(uint32_t now) {
+#if USE_OLED
+  if (!oledOk) return;
+  static const char *NAMES[] = {"CLEAR", "WARNING", "DANGER", "FAULT"};
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(2); oled.setCursor(0, 0); oled.print(NAMES[zoneOut]);
+  oled.setTextSize(1); oled.setCursor(0, 22);
+  oled.printf("2450 near %d mm\n", nearMm);
+  oled.printf("2412 st%d m%d s%d cm\n", ld2412.state, ld2412.moveCm, ld2412.statCm);
+  oled.printf("PIR %d%s\n", digitalRead(PIN_PIR), now < PIR_WARMUP_MS ? " warmup" : "");
+  oled.printf("W%d D%d %s\n", WARN_MM, DANGER_MM, buzzerMuted ? "mute" : "");
+  oled.printf("NET %s", netMqtt ? "MQTT ok" : (netWifi ? "WiFi, no MQTT" : "no WiFi"));
+  oled.display();
+#endif
+}
+
+void handleCommand(char c) {
+  switch (c) {
+    case 'm': markerWindow = ++markerId; Serial.printf("# MARKER %d\n", markerId); break;
+    case 'b': buzzerMuted = !buzzerMuted; printSettings(); break;
+    case 'w': { int v = Serial.parseInt(); if (v > DANGER_MM) WARN_MM = v; printSettings(); break; }
+    case 'd': { int v = Serial.parseInt(); if (v > 0 && v < WARN_MM) DANGER_MM = v; printSettings(); break; }
+    case 's': selfTest(); break;
+    default: break;
+  }
+}
+
+// ----------------------------- NETWORK (runs on core 0) ---------------------
+// Design: the safety loop (sensors -> zone -> lights) runs on core 1 and NEVER
+// waits for the network. WiFi + MQTT run in their own task on core 0. They only
+// exchange data through a snapshot (copied under a lock) and two queues, so a
+// lost WiFi or broker can never delay or block the safety decision.
+
+void handleCommandStr(const char *s);   // defined below
+
+void fillSnap(uint32_t now) {
+  Snap s;
+  bool s2450 = stale(ld2450.lastFrameMs, ld2450.frames, now);
+  bool s2412 = stale(ld2412.lastFrameMs, ld2412.frames, now);
+  s.t = now; s.zone = zoneOut; s.z2450 = zone2450; s.z2412 = zone2412; s.zpir = zonePir;
+  s.nearMm = nearMm; s.n2450 = s2450 ? -1 : ld2450.n;
+  for (int i = 0; i < 3; i++) {
+    s.tval[i] = !s2450 && ld2450.t[i].valid;
+    s.tx[i] = ld2450.t[i].x; s.ty[i] = ld2450.t[i].y; s.tv[i] = ld2450.t[i].v;
+  }
+  s.st2412 = s2412 ? -1 : ld2412.state; s.mv2412 = ld2412.moveCm; s.sc2412 = ld2412.statCm;
+  s.out2412 = digitalRead(PIN_LD2412_OUT); s.pir = digitalRead(PIN_PIR);
+  s.lux = luxOk ? lux : -1; s.warn = WARN_MM; s.danger = DANGER_MM;
+  s.marker = markerId; s.muted = buzzerMuted;
+  s.f2450 = ld2450.frames; s.f2412 = ld2412.frames;
+  portENTER_CRITICAL(&snapMux); snapShared = s; portEXIT_CRITICAL(&snapMux);
+}
+
+int stateJson(const Snap &s, char *out, size_t n) {
+  int k = snprintf(out, n,
+    "{\"t\":%lu,\"zone\":%d,\"z2450\":%d,\"z2412\":%d,\"zpir\":%d,\"near_mm\":%d,\"n2450\":%d,\"targets\":[",
+    (unsigned long)s.t, s.zone, s.z2450, s.z2412, s.zpir, s.nearMm, s.n2450);
+  bool first = true;
+  for (int i = 0; i < 3; i++) {
+    if (!s.tval[i]) continue;
+    k += snprintf(out + k, n - k, "%s{\"x\":%d,\"y\":%d,\"v\":%d}", first ? "" : ",", s.tx[i], s.ty[i], s.tv[i]);
+    first = false;
+  }
+  k += snprintf(out + k, n - k,
+    "],\"ld2412\":{\"state\":%d,\"move_cm\":%d,\"still_cm\":%d,\"out\":%d},\"pir\":%d,\"lux\":%.1f,"
+    "\"warn_mm\":%d,\"danger_mm\":%d,\"muted\":%s,\"marker\":%d,\"f2450\":%lu,\"f2412\":%lu,\"rssi\":%d}",
+    s.st2412, s.mv2412, s.sc2412, s.out2412, s.pir, s.lux, s.warn, s.danger,
+    s.muted ? "true" : "false", s.marker, (unsigned long)s.f2450, (unsigned long)s.f2412, netRssi);
+  return k;
+}
+
+void mqttCallback(char *topic, byte *payload, unsigned int len) {
+  char buf[64];
+  if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
+  memcpy(buf, payload, len); buf[len] = 0;
+  if (strncmp(buf, "ping", 4) == 0) {             // echo straight back: round-trip time test
+    mqtt.publish(TOPIC_BASE "/pong", buf);
+    return;
+  }
+  Cmd c; strncpy(c.s, buf, sizeof(c.s) - 1); c.s[sizeof(c.s) - 1] = 0;
+  xQueueSend(cmdQueue, &c, 0);                    // executed by the safety loop, not here
+}
+
+bool mqttConnect() {
+  char id[24];
+  snprintf(id, sizeof(id), "guard-%06lX", (unsigned long)(ESP.getEfuseMac() & 0xFFFFFF));
+  // "last will": if the ESP32 drops off, the broker itself publishes "offline"
+  if (!mqtt.connect(id, TOPIC_BASE "/status", 1, true, "offline")) return false;
+  mqtt.publish(TOPIC_BASE "/status", "online", true);
+  mqtt.subscribe(TOPIC_BASE "/cmd");
+  netConnects++;
+  return true;
+}
+
+void netTask(void *) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(768);
+  mqtt.setKeepAlive(5);            // broker notices a dead ESP32 within ~7 s
+  uint32_t lastWifiTry = millis(), lastMqttTry = 0, lastState = 0;
+  static char json[700];
+  for (;;) {
+    uint32_t now = millis();
+    netWifi = (WiFi.status() == WL_CONNECTED);
+    if (!netWifi) {
+      netMqtt = false;
+      if (now - lastWifiTry > 15000) { lastWifiTry = now; WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASS); }
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    netRssi = WiFi.RSSI();
+    if (!mqtt.connected()) {
+      netMqtt = false;
+      if (now - lastMqttTry > 3000) { lastMqttTry = now; netMqtt = mqttConnect(); }
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+    netMqtt = true;
+    mqtt.loop();
+
+    ZoneEvent e;
+    while (xQueueReceive(evQueue, &e, 0) == pdTRUE) {
+      snprintf(json, sizeof(json),
+        "{\"t\":%lu,\"from\":%d,\"to\":%d,\"near_mm\":%d,\"z2450\":%d,\"z2412\":%d,\"zpir\":%d}",
+        (unsigned long)e.t, e.from, e.to, e.nearMm, e.z2450, e.z2412, e.zpir);
+      mqtt.publish(TOPIC_BASE "/event", json);
+    }
+    if (now - lastState >= STATE_PERIOD_MS) {
+      lastState = now;
+      Snap s;
+      portENTER_CRITICAL(&snapMux); s = snapShared; portEXIT_CRITICAL(&snapMux);
+      stateJson(s, json, sizeof(json));
+      if (mqtt.publish(TOPIC_BASE "/state", json)) netPublished++;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// commands from MQTT (dashboard / logger): m, b, s, w1500, d500
+void handleCommandStr(const char *s) {
+  while (*s == ' ') s++;
+  switch (s[0]) {
+    case 'm': markerWindow = ++markerId; Serial.printf("# MARKER %d (mqtt)\n", markerId); break;
+    case 'b': buzzerMuted = !buzzerMuted; printSettings(); break;
+    case 'w': { int v = atoi(s + 1); if (v > DANGER_MM && v <= 6000) WARN_MM = v; printSettings(); break; }
+    case 'd': { int v = atoi(s + 1); if (v > 0 && v < WARN_MM) DANGER_MM = v; printSettings(); break; }
+    case 's': selfTest(); break;
+    default: break;
+  }
+}
+
+// ----------------------------- SETUP / LOOP --------------------------------
+void setup() {
+  int outs[] = {PIN_LIGHT_R, PIN_LIGHT_G, PIN_BUZZER};
+  for (int p : outs) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_LD2412_OUT, INPUT);
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+
+  Serial.begin(USB_BAUD);
+  Serial.setTimeout(50);
+  delay(300);
+  Serial.println();
+  Serial.println("# ===== Presence safety-zone logger + MQTT =====");
+
+  Serial1.setRxBufferSize(1024);
+  Serial1.begin(115200, SERIAL_8N1, PIN_LD2412_RX, -1);
+  Serial2.setRxBufferSize(1024);
+  Serial2.begin(256000, SERIAL_8N1, PIN_LD2450_RX, PIN_LD2450_TX);
+
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  mpuOk = mpuBegin();
+  luxOk = luxBegin();
+#if USE_OLED
+  oledOk = i2cPresent(ADDR_OLED) && oled.begin(SSD1306_SWITCHCAPVCC, ADDR_OLED);
+#endif
+  Serial.printf("# MPU6050 %s, BH1750 %s, OLED %s\n",
+                mpuOk ? "OK" : "MISSING", luxOk ? "OK" : "MISSING", oledOk ? "OK" : "MISSING");
+  selfTest();
+  printSettings();
+  Serial.println("# Zone codes: 0 clear, 1 warning, 2 danger, 3 fault (radar silent)");
+  Serial.println("# PIR ignored for the first 60 s while it settles");
+  Serial.println("t_ms,row,pir,ld2412_out,ld2412_state,ld2412_move_cm,ld2412_move_en,"
+                 "ld2412_stat_cm,ld2412_stat_en,ld2450_n,"
+                 "t1_x_mm,t1_y_mm,t1_v_cms,t2_x_mm,t2_y_mm,t2_v_cms,t3_x_mm,t3_y_mm,t3_v_cms,"
+                 "near_mm,zone_2450,zone_2412,zone_pir,zone,"
+                 "lux,ax_g,ay_g,az_g,vib_rms_g,button,marker,warn_mm,danger_mm");
+  lastButton = !digitalRead(PIN_BUTTON);
+
+  evQueue  = xQueueCreate(20, sizeof(ZoneEvent));
+  cmdQueue = xQueueCreate(10, sizeof(Cmd));
+  fillSnap(millis());
+  xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 1, nullptr, 0);
+  Serial.printf("# NET connecting to WiFi '%s', broker %s:%u\n", WIFI_SSID, MQTT_HOST, MQTT_PORT);
+}
+
+void loop() {
+  static uint32_t lastImuUs = 0, lastLogMs = 0, lastLuxMs = 0, lastOledMs = 0, lastHealthMs = 0;
+  uint32_t now = millis();
+
+  while (Serial1.available()) ld2412Feed(Serial1.read());
+  while (Serial2.available()) ld2450Feed(Serial2.read());
+  while (Serial.available())  handleCommand(Serial.read());
+
+  bool btn = !digitalRead(PIN_BUTTON);
+  if (btn && !lastButton) { markerWindow = ++markerId; Serial.printf("# MARKER %d (button)\n", markerId); }
+  lastButton = btn;
+
+  Cmd c;
+  while (xQueueReceive(cmdQueue, &c, 0) == pdTRUE) handleCommandStr(c.s);
+
+  static uint32_t lastEventMs = 0;
+  int prevZone = zoneOut;
+  if (updateZones(now)) {
+    ZoneEvent e = {now, (int8_t)prevZone, (int8_t)zoneOut, (int8_t)zone2450, (int8_t)zone2412, (int8_t)zonePir, nearMm};
+    xQueueSend(evQueue, &e, 0);                  // never waits: if the queue is full, the event is dropped
+    if (now - lastEventMs >= 100) { lastEventMs = now; printRow(now, 1); }
+  }
+
+  static uint32_t lastSnapMs = 0;
+  if (now - lastSnapMs >= 50) { lastSnapMs = now; fillSnap(now); }
+
+  static bool lastWifi = false, lastMqtt = false;
+  if (netWifi != lastWifi) {
+    lastWifi = netWifi;
+    if (netWifi) Serial.printf("# NET WiFi connected, ESP32 IP %s\n", WiFi.localIP().toString().c_str());
+    else         Serial.println("# NET WiFi lost (safety loop unaffected)");
+  }
+  if (netMqtt != lastMqtt) {
+    lastMqtt = netMqtt;
+    Serial.println(netMqtt ? "# NET MQTT connected" : "# NET MQTT disconnected (safety loop unaffected)");
+  }
+  driveOutputs(now);
+
+  if (mpuOk && micros() - lastImuUs >= IMU_PERIOD_US) { lastImuUs = micros(); mpuSample(); }
+  if (luxOk && now - lastLuxMs >= LUX_PERIOD_MS) { lastLuxMs = now; luxRead(); }
+  if (now - lastLogMs >= LOG_PERIOD_MS) { lastLogMs = now; printRow(now, 0); }
+  if (now - lastOledMs >= OLED_PERIOD_MS) { lastOledMs = now; drawOled(now); }
+  if (now - lastHealthMs >= HEALTH_PERIOD_MS) { lastHealthMs = now; printHealth(now); }
+}
+
