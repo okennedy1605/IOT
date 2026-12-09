@@ -1,0 +1,519 @@
+/*
+  ===========================================================================
+   Machine-guard sensor LOGGER  —  ESP32 DevKit (WROOM-32)
+  ===========================================================================
+   Streams one CSV line every LOG_PERIOD_MS over USB serial at 115200 baud.
+   Lines starting with '#' are comments/health checks: strip them before
+   analysis (e.g. pandas: pd.read_csv(f, comment='#')).
+
+   Sensors logged
+     - HC-SR501 PIR (digital)
+     - LD2412 presence radar: OUT pin + UART1 frames (state, moving/static
+       distance + energy)
+     - LD2450 tracking radar: UART2 frames (up to 3 targets: x, y, speed)
+     - BH1750 light (I2C 0x23)
+     - MPU6050 on the motor (I2C 0x68): accel + vibration RMS per window
+     - IR receiver (last command received in the window)
+     - RESET button (used here as an event marker)
+   Actuators are only moved by YOU, via Serial Monitor commands:
+     f  = fan on/off        + / -  = fan duty up/down (10% steps)
+     o  = guard open        c      = guard closed
+     t  = task light toggle m      = drop an event marker
+     s  = re-run the startup self-test
+
+   Libraries (Library Manager):
+     ESP32Servo (Kevin Harrington), IRremote (Armin Joachimsmeyer, v4.x),
+     Adafruit SSD1306 + Adafruit GFX   (set USE_OLED 0 / USE_IR 0 to skip)
+   Board: "ESP32 Dev Module" (esp32 core 2.0.x or 3.x both work)
+
+   POWER: while the USB cable is plugged in, unplug the 5 V -> VIN wire
+   (the "plug in only with USB out" wire). Keep all GNDs connected.
+  ===========================================================================
+*/
+
+#include <Wire.h>
+#include <ESP32Servo.h>
+
+#define USE_OLED 1
+#define USE_IR   1
+
+#if USE_OLED
+  #include <Adafruit_GFX.h>
+  #include <Adafruit_SSD1306.h>
+#endif
+#if USE_IR
+  #include <IRremote.hpp>
+#endif
+
+// ----------------------------- PIN MAP -------------------------------------
+// Read off the wiring diagram. If the startup self-test / health lines show a
+// mismatch, fix it HERE and nowhere else.
+// Sense side
+const int PIN_LD2412_RX  = 35;  // ESP32 RX1  <- LD2412 TX  (input-only pin, OK)
+const int PIN_LD2412_OUT = 34;  // LD2412 OUT, HIGH = presence
+const int PIN_LD2450_RX  = 16;  // RX2 <- LD2450 TX
+const int PIN_LD2450_TX  = 17;  // TX2 -> LD2450 RX
+const int PIN_PIR        = 4;   // HC-SR501 OUT
+const int PIN_BUTTON     = 18;  // board B RESET button
+const int PIN_IR         = 23;  // IR receiver S
+const int PIN_SDA        = 21;
+const int PIN_SCL        = 22;
+// Drive side
+const int PIN_FAN_EN     = 32;  // L293D pin 1 (EN1,2) - PWM
+const int PIN_FAN_IN1    = 33;  // L293D pin 2 (IN1). IN2 assumed tied to GND
+const int PIN_LIGHT_R    = 25;  // stack light red
+const int PIN_LIGHT_G    = 26;  // stack light green
+const int PIN_BUZZER     = 27;  // PN2222 base via 1k
+const int PIN_TASK       = 14;  // task light
+const int PIN_SERVO      = 13;  // SG90 guard servo
+
+const bool BUTTON_ACTIVE_LOW = true;   // button to GND, internal pull-up
+
+// ----------------------------- SETTINGS ------------------------------------
+const uint32_t USB_BAUD       = 115200;
+const uint32_t LD2412_BAUD    = 115200;
+const uint32_t LD2450_BAUD    = 256000;
+const uint32_t LOG_PERIOD_MS  = 1000;   // 1 Hz for overnight runs; set 100 for 10 Hz tests
+const uint32_t IMU_PERIOD_US  = 4000;   // 250 Hz vibration sampling
+const uint32_t LUX_PERIOD_MS  = 200;
+const uint32_t OLED_PERIOD_MS = 500;
+const uint32_t HEALTH_PERIOD_MS = 5000;
+const uint32_t RADAR_STALE_MS = 1000;   // no frame for this long -> logged as -1
+const int      GUARD_OPEN_DEG   = 0;
+const int      GUARD_CLOSED_DEG = 90;
+const int      FAN_PWM_FREQ     = 1000; // L293D is slow; keep PWM low
+const int      FAN_PWM_BITS     = 8;
+const int      FAN_LEDC_CH      = 15;   // only used on core 2.x
+
+const uint8_t ADDR_MPU  = 0x68;
+const uint8_t ADDR_LUX  = 0x23;
+const uint8_t ADDR_OLED = 0x3C;
+
+// ----------------------------- STATE ---------------------------------------
+Servo guardServo;
+#if USE_OLED
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+#endif
+
+bool mpuOk = false, luxOk = false, oledOk = false;
+
+// LD2412
+struct {
+  int state = -1, moveCm = -1, moveEn = -1, statCm = -1, statEn = -1;
+  uint32_t lastFrameMs = 0, frames = 0, bytes = 0;
+} ld2412;
+
+// LD2450
+struct Target { int x = 0, y = 0, v = 0; bool valid = false; };
+struct {
+  Target t[3];
+  int n = -1;
+  uint32_t lastFrameMs = 0, frames = 0, bytes = 0;
+} ld2450;
+
+// IMU
+float ax = 0, ay = 0, az = 0;
+float mpuTempC = NAN;        // MPU6050 die temperature (tracks room temp, reads a few C high)
+double vibSum = 0, vibSumSq = 0;
+uint32_t vibN = 0;
+
+float lux = -1;
+long  irCmdWindow = -1;      // command seen during this log window, else -1
+uint32_t irCount = 0;
+int   markerId = 0, markerWindow = 0;
+bool  lastButton = false;
+
+int   fanDuty = 0;           // 0..255
+int   fanSetDuty = 160;      // duty used when 'f' turns the fan on
+bool  guardClosed = false;
+bool  taskOn = false;
+
+// ----------------------------- HELPERS -------------------------------------
+void fanPwmBegin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(PIN_FAN_EN, FAN_PWM_FREQ, FAN_PWM_BITS);
+#else
+  ledcSetup(FAN_LEDC_CH, FAN_PWM_FREQ, FAN_PWM_BITS);
+  ledcAttachPin(PIN_FAN_EN, FAN_LEDC_CH);
+#endif
+}
+
+void fanPwmWrite(int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PIN_FAN_EN, duty);
+#else
+  ledcWrite(FAN_LEDC_CH, duty);
+#endif
+}
+
+void setFan(int duty) {
+  fanDuty = constrain(duty, 0, 255);
+  digitalWrite(PIN_FAN_IN1, fanDuty > 0 ? HIGH : LOW);
+  fanPwmWrite(fanDuty);
+}
+
+void setGuard(bool closed) {
+  guardClosed = closed;
+  guardServo.write(closed ? GUARD_CLOSED_DEG : GUARD_OPEN_DEG);
+}
+
+bool i2cPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+bool i2cWrite8(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+bool readButton() {
+  bool raw = digitalRead(PIN_BUTTON);
+  return BUTTON_ACTIVE_LOW ? !raw : raw;
+}
+
+void beep(int ms) {
+  digitalWrite(PIN_BUZZER, HIGH);
+  delay(ms);
+  digitalWrite(PIN_BUZZER, LOW);
+}
+
+// ----------------------------- MPU6050 -------------------------------------
+bool mpuBegin() {
+  if (!i2cPresent(ADDR_MPU)) return false;
+  i2cWrite8(ADDR_MPU, 0x6B, 0x00);   // wake up, internal clock
+  i2cWrite8(ADDR_MPU, 0x1A, 0x02);   // DLPF ~94 Hz
+  i2cWrite8(ADDR_MPU, 0x1B, 0x00);   // gyro +-250 dps
+  i2cWrite8(ADDR_MPU, 0x1C, 0x00);   // accel +-2 g  (16384 LSB/g)
+  return true;
+}
+
+void mpuSample() {
+  Wire.beginTransmission(ADDR_MPU);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.requestFrom((uint8_t)ADDR_MPU, (uint8_t)8) != 8) return;
+  int16_t rx = (Wire.read() << 8) | Wire.read();
+  int16_t ry = (Wire.read() << 8) | Wire.read();
+  int16_t rz = (Wire.read() << 8) | Wire.read();
+  int16_t rt = (Wire.read() << 8) | Wire.read();
+  mpuTempC = rt / 340.0f + 36.53f;
+  ax = rx / 16384.0f;
+  ay = ry / 16384.0f;
+  az = rz / 16384.0f;
+  double mag = sqrt((double)ax * ax + (double)ay * ay + (double)az * az);
+  vibSum += mag;
+  vibSumSq += mag * mag;
+  vibN++;
+}
+
+// ----------------------------- BH1750 --------------------------------------
+bool luxBegin() {
+  if (!i2cPresent(ADDR_LUX)) return false;
+  Wire.beginTransmission(ADDR_LUX); Wire.write(0x01); Wire.endTransmission(); // power on
+  Wire.beginTransmission(ADDR_LUX); Wire.write(0x10); Wire.endTransmission(); // cont. H-res
+  return true;
+}
+
+void luxRead() {
+  if (Wire.requestFrom((uint8_t)ADDR_LUX, (uint8_t)2) != 2) return;
+  uint16_t raw = (Wire.read() << 8) | Wire.read();
+  lux = raw / 1.2f;
+}
+
+// ----------------------------- LD2412 parser -------------------------------
+// Frame: F4 F3 F2 F1 | len(2, LE) | data[len] | F8 F7 F6 F5
+// data:  type(0x01 eng / 0x02 basic) AA state movDist(2) movEn statDist(2) statEn ...
+void ld2412Feed(uint8_t b) {
+  static const uint8_t HEAD[4] = {0xF4, 0xF3, 0xF2, 0xF1};
+  static uint8_t buf[64];
+  static int idx = 0;
+  static int len = 0;
+  ld2412.bytes++;
+
+  if (idx < 4) {                              // hunting for header
+    if (b == HEAD[idx]) buf[idx++] = b;
+    else idx = (b == HEAD[0]) ? 1 : 0;
+    return;
+  }
+  buf[idx++] = b;
+  if (idx == 6) {
+    len = buf[4] | (buf[5] << 8);
+    if (len < 9 || len > (int)sizeof(buf) - 10) { idx = 0; return; }
+  }
+  if (idx > 6 && idx == 6 + len + 4) {        // full frame in buffer
+    const uint8_t *d = &buf[6];
+    const uint8_t *t = &buf[6 + len];
+    if (t[0] == 0xF8 && t[1] == 0xF7 && t[2] == 0xF6 && t[3] == 0xF5 && d[1] == 0xAA) {
+      ld2412.state  = d[2];
+      ld2412.moveCm = d[3] | (d[4] << 8);
+      ld2412.moveEn = d[5];
+      ld2412.statCm = d[6] | (d[7] << 8);
+      ld2412.statEn = d[8];
+      ld2412.lastFrameMs = millis();
+      ld2412.frames++;
+    }
+    idx = 0;
+  }
+}
+
+// ----------------------------- LD2450 parser -------------------------------
+// Frame (30 bytes): AA FF 03 00 | 3 x [x(2) y(2) speed(2) res(2)] | 55 CC
+// Sign convention: MSB set = positive, clear = negative; low 15 bits = magnitude
+int ld2450Decode(uint16_t raw) {
+  return (raw & 0x8000) ? (int)(raw & 0x7FFF) : -(int)(raw & 0x7FFF);
+}
+
+void ld2450Feed(uint8_t b) {
+  static uint8_t f[30];
+  static int idx = 0;
+  static const uint8_t HEAD[4] = {0xAA, 0xFF, 0x03, 0x00};
+  ld2450.bytes++;
+
+  if (idx < 4) {
+    if (b == HEAD[idx]) f[idx++] = b;
+    else idx = (b == HEAD[0]) ? 1 : 0;
+    return;
+  }
+  f[idx++] = b;
+  if (idx < 30) return;
+  idx = 0;
+  if (f[28] != 0x55 || f[29] != 0xCC) return;
+
+  int n = 0;
+  for (int i = 0; i < 3; i++) {
+    const uint8_t *p = &f[4 + i * 8];
+    uint16_t rx = p[0] | (p[1] << 8);
+    uint16_t ry = p[2] | (p[3] << 8);
+    uint16_t rv = p[4] | (p[5] << 8);
+    Target &t = ld2450.t[i];
+    t.valid = (rx | ry | rv) != 0;
+    t.x = t.valid ? ld2450Decode(rx) : 0;
+    t.y = t.valid ? ld2450Decode(ry) : 0;
+    t.v = t.valid ? ld2450Decode(rv) : 0;
+    if (t.valid) n++;
+  }
+  ld2450.n = n;
+  ld2450.lastFrameMs = millis();
+  ld2450.frames++;
+}
+
+// ----------------------------- SELF-TEST -----------------------------------
+void i2cScan() {
+  Serial.print("# I2C scan:");
+  int found = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    if (i2cPresent(a)) { Serial.printf(" 0x%02X", a); found++; }
+  }
+  Serial.println(found ? "" : " none found - check SDA/SCL/3V3");
+  Serial.println("#   expect 0x23 BH1750, 0x3C OLED, 0x68 MPU6050");
+}
+
+void outputSelfTest() {
+  struct { int pin; const char *name; } outs[] = {
+    {PIN_LIGHT_R, "stack RED"}, {PIN_LIGHT_G, "stack GREEN"},
+    {PIN_TASK, "task light"},   {PIN_BUZZER, "buzzer"}};
+  Serial.println("# Output self-test (fan is NOT pulsed):");
+  for (auto &o : outs) {
+    Serial.printf("#   GPIO%-2d -> %s\n", o.pin, o.name);
+    digitalWrite(o.pin, HIGH);
+    delay(o.pin == PIN_BUZZER ? 120 : 500);
+    digitalWrite(o.pin, LOW);
+    delay(150);
+  }
+  Serial.println("#   If a different thing lit up than named, swap the pins in PIN MAP.");
+}
+
+// ----------------------------- HEALTH --------------------------------------
+void printHealth() {
+  uint32_t now = millis();
+  Serial.printf("# HEALTH t=%lu | LD2412 bytes=%lu frames=%lu%s | LD2450 bytes=%lu frames=%lu%s"
+                " | MPU=%d LUX=%d OLED=%d | IR=%lu | raw PIR=%d OUT=%d BTN=%d\n",
+                now,
+                ld2412.bytes, ld2412.frames,
+                ld2412.bytes == 0 ? " (NO DATA: swap PIN_LD2412_RX/OUT?)" : "",
+                ld2450.bytes, ld2450.frames,
+                ld2450.bytes == 0 ? " (NO DATA: swap RX2/TX2?)" : "",
+                mpuOk, luxOk, oledOk, irCount,
+                digitalRead(PIN_PIR), digitalRead(PIN_LD2412_OUT), digitalRead(PIN_BUTTON));
+}
+
+// ----------------------------- OLED ----------------------------------------
+void drawOled(bool presence, int nearMm) {
+#if USE_OLED
+  if (!oledOk) return;
+  oled.clearDisplay();
+  oled.setTextSize(1);
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setCursor(0, 0);
+  oled.printf("LOG %lus  %s\n", millis() / 1000, presence ? "PRESENCE" : "clear");
+  oled.printf("PIR %d  2412 %d/%d\n", digitalRead(PIN_PIR), digitalRead(PIN_LD2412_OUT), ld2412.state);
+  oled.printf("2450 n=%d near=%d\n", ld2450.n, nearMm);
+  oled.printf("Lux %.1f\n", lux);
+  oled.printf("Az %.2fg\n", az);
+  oled.printf("Fan %d%%  %s\n", fanDuty * 100 / 255, guardClosed ? "CLOSED" : "OPEN");
+  oled.printf("Marker %d\n", markerId);
+  oled.display();
+#endif
+}
+
+// ----------------------------- COMMANDS ------------------------------------
+void handleCommand(char c) {
+  switch (c) {
+    case 'f': setFan(fanDuty > 0 ? 0 : fanSetDuty); break;
+    case '+': fanSetDuty = min(255, fanSetDuty + 26); if (fanDuty) setFan(fanSetDuty); break;
+    case '-': fanSetDuty = max(26, fanSetDuty - 26);  if (fanDuty) setFan(fanSetDuty); break;
+    case 'o': setGuard(false); break;
+    case 'c': setGuard(true); break;
+    case 't': taskOn = !taskOn; digitalWrite(PIN_TASK, taskOn); break;
+    case 'm': markerWindow = ++markerId; break;
+    case 's': setFan(0); i2cScan(); outputSelfTest(); return;
+    default: return;
+  }
+  Serial.printf("# CMD '%c' -> fan=%d set=%d guard=%s task=%d marker=%d\n",
+                c, fanDuty, fanSetDuty, guardClosed ? "closed" : "open", taskOn, markerId);
+}
+
+// ----------------------------- SETUP ---------------------------------------
+void setup() {
+  // Outputs low first so nothing twitches
+  int outs[] = {PIN_FAN_IN1, PIN_LIGHT_R, PIN_LIGHT_G, PIN_BUZZER, PIN_TASK};
+  for (int p : outs) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  fanPwmBegin();
+  setFan(0);
+
+  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_LD2412_OUT, INPUT);            // GPIO34: no internal pulls exist
+  pinMode(PIN_BUTTON, BUTTON_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
+
+  Serial.begin(USB_BAUD);
+  delay(300);
+  Serial.println();
+  Serial.println("# ===== Machine-guard logger =====");
+
+  Serial1.setRxBufferSize(1024);
+  Serial1.begin(LD2412_BAUD, SERIAL_8N1, PIN_LD2412_RX, -1);
+  Serial2.setRxBufferSize(1024);
+  Serial2.begin(LD2450_BAUD, SERIAL_8N1, PIN_LD2450_RX, PIN_LD2450_TX);
+
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  i2cScan();
+  mpuOk = mpuBegin();
+  luxOk = luxBegin();
+#if USE_OLED
+  oledOk = i2cPresent(ADDR_OLED) && oled.begin(SSD1306_SWITCHCAPVCC, ADDR_OLED);
+  if (oledOk) { oled.clearDisplay(); oled.display(); }
+#endif
+  Serial.printf("# MPU6050 %s, BH1750 %s, OLED %s\n",
+                mpuOk ? "OK" : "MISSING", luxOk ? "OK" : "MISSING", oledOk ? "OK" : "MISSING");
+
+#if USE_IR
+  IrReceiver.begin(PIN_IR, DISABLE_LED_FEEDBACK);
+#endif
+
+  ESP32PWM::allocateTimer(1);
+  guardServo.setPeriodHertz(50);
+  guardServo.attach(PIN_SERVO, 500, 2400);
+  setGuard(false);
+
+  outputSelfTest();
+  Serial.println("# PIR needs ~60 s to settle after power-up; early PIR data is unreliable.");
+  Serial.println("# Commands: f fan, +/- duty, o/c guard, t task light, m marker, s self-test");
+
+  Serial.println("t_ms,pir,ld2412_out,ld2412_state,ld2412_move_cm,ld2412_move_en,"
+                 "ld2412_stat_cm,ld2412_stat_en,ld2450_n,"
+                 "t1_x_mm,t1_y_mm,t1_v_cms,t2_x_mm,t2_y_mm,t2_v_cms,t3_x_mm,t3_y_mm,t3_v_cms,"
+                 "near_mm,lux,ax_g,ay_g,az_g,vib_rms_g,ir_cmd,button,fan_duty,guard_closed,marker,temp_c");
+  digitalWrite(PIN_LIGHT_G, HIGH);
+  lastButton = readButton();
+}
+
+// ----------------------------- LOOP ----------------------------------------
+void loop() {
+  static uint32_t lastImuUs = 0, lastLogMs = 0, lastLuxMs = 0, lastOledMs = 0, lastHealthMs = 0;
+  uint32_t nowMs = millis();
+  uint32_t nowUs = micros();
+
+  while (Serial1.available()) ld2412Feed(Serial1.read());
+  while (Serial2.available()) ld2450Feed(Serial2.read());
+  while (Serial.available())  handleCommand(Serial.read());
+
+#if USE_IR
+  if (IrReceiver.decode()) {
+    if (!(IrReceiver.decodedIRData.flags & IRDATA_FLAGS_IS_REPEAT)) {
+      irCmdWindow = IrReceiver.decodedIRData.command;
+      irCount++;
+    }
+    IrReceiver.resume();
+  }
+#endif
+
+  bool btn = readButton();
+  if (btn && !lastButton) { markerWindow = ++markerId; beep(40); }
+  lastButton = btn;
+
+  if (mpuOk && (uint32_t)(nowUs - lastImuUs) >= IMU_PERIOD_US) { lastImuUs = nowUs; mpuSample(); }
+  if (luxOk && nowMs - lastLuxMs >= LUX_PERIOD_MS) { lastLuxMs = nowMs; luxRead(); }
+
+  if (nowMs - lastLogMs >= LOG_PERIOD_MS) {
+    lastLogMs = nowMs;
+
+    bool s2412 = (ld2412.frames == 0) || (nowMs - ld2412.lastFrameMs > RADAR_STALE_MS);
+    bool s2450 = (ld2450.frames == 0) || (nowMs - ld2450.lastFrameMs > RADAR_STALE_MS);
+
+    int nearMm = -1;
+    if (!s2450) {
+      for (auto &t : ld2450.t) {
+        if (!t.valid) continue;
+        int d = (int)sqrtf((float)t.x * t.x + (float)t.y * t.y);
+        if (nearMm < 0 || d < nearMm) nearMm = d;
+      }
+    }
+
+    double vib = -1;
+    if (vibN > 1) {
+      double mean = vibSum / vibN;
+      double var = vibSumSq / vibN - mean * mean;
+      vib = var > 0 ? sqrt(var) : 0;
+    }
+    vibSum = vibSumSq = 0; vibN = 0;
+
+    int pir = digitalRead(PIN_PIR);
+    int out = digitalRead(PIN_LD2412_OUT);
+    bool presence = pir || out || (!s2450 && ld2450.n > 0);
+    digitalWrite(PIN_LIGHT_R, presence);
+
+    char line[320];
+    int k = snprintf(line, sizeof(line), "%lu,%d,%d,", nowMs, pir, out);
+    if (s2412) k += snprintf(line + k, sizeof(line) - k, "-1,,,,,");
+    else       k += snprintf(line + k, sizeof(line) - k, "%d,%d,%d,%d,%d,",
+                             ld2412.state, ld2412.moveCm, ld2412.moveEn, ld2412.statCm, ld2412.statEn);
+    if (s2450) k += snprintf(line + k, sizeof(line) - k, "-1,,,,,,,,,,");
+    else {
+      k += snprintf(line + k, sizeof(line) - k, "%d,", ld2450.n);
+      for (auto &t : ld2450.t) {
+        if (t.valid) k += snprintf(line + k, sizeof(line) - k, "%d,%d,%d,", t.x, t.y, t.v);
+        else         k += snprintf(line + k, sizeof(line) - k, ",,,");
+      }
+    }
+    k += snprintf(line + k, sizeof(line) - k, "%d,", nearMm);
+    if (luxOk) k += snprintf(line + k, sizeof(line) - k, "%.1f,", lux);
+    else       k += snprintf(line + k, sizeof(line) - k, ",");
+    if (mpuOk) k += snprintf(line + k, sizeof(line) - k, "%.3f,%.3f,%.3f,%.4f,", ax, ay, az, vib);
+    else       k += snprintf(line + k, sizeof(line) - k, ",,,,");
+    k += snprintf(line + k, sizeof(line) - k, "%ld,%d,%d,%d,%d,",
+                  irCmdWindow, btn, fanDuty, guardClosed, markerWindow);
+    if (mpuOk) snprintf(line + k, sizeof(line) - k, "%.2f", mpuTempC);
+    Serial.println(line);
+
+    irCmdWindow = -1;
+    markerWindow = 0;
+
+    if (nowMs - lastOledMs >= OLED_PERIOD_MS) { lastOledMs = nowMs; drawOled(presence, nearMm); }
+  }
+
+  if (nowMs - lastHealthMs >= HEALTH_PERIOD_MS) { lastHealthMs = nowMs; printHealth(); }
+}
